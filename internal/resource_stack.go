@@ -29,8 +29,11 @@ func resourcePortainerStack() *schema.Resource {
 				if err != nil {
 					return nil, fmt.Errorf("invalid ID format. Use '<endpoint_id>-<stack_id>-<deployment_type>'")
 				}
+				//jo, _ := json.Marshal(d)
+				//return nil, fmt.Errorf("ResourceData: %s\n", string(jo))
 				d.Set("endpoint_id", endpointID)
 				d.Set("deployment_type", deploymentType)
+				d.Set("method", "string")
 				d.SetId(fmt.Sprintf("%d", stackID))
 				return []*schema.ResourceData{d}, nil
 			},
