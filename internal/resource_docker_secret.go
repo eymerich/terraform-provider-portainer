@@ -1,12 +1,18 @@
 package internal
 
 import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
+	"strconv"
+	"strings"
 
 	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/schema"
+	"golang.org/x/crypto/pbkdf2"
 )
 
 func resourceDockerSecret() *schema.Resource {
@@ -15,16 +21,35 @@ func resourceDockerSecret() *schema.Resource {
 		Read:   resourceDockerSecretRead,
 		Delete: resourceDockerSecretDelete,
 		Update: resourceDockerSecretUpdate,
+		CustomizeDiff: func(ctx context.Context, diff *schema.ResourceDiff, meta interface{}) error {
+			if diff.HasChange("data") {
+				client := meta.(*APIClient)
+				data := diff.Get("data").(string)
+				dataHash := generateDataHash(data, client)
+				diff.SetNew("data_hash", dataHash)
+			}
+			return nil
+		},
 		Importer: &schema.ResourceImporter{
 			State: func(d *schema.ResourceData, meta interface{}) ([]*schema.ResourceData, error) {
 				importID := d.Id()
-				var endpointID int
-				var secretID string
-				n, err := fmt.Sscanf(importID, "%d-%s", &endpointID, &secretID)
-				if err != nil || n != 2 {
-					return nil, fmt.Errorf("invalid import ID format. Expected '<endpoint_id>-<secret_id>'")
+				parts := strings.Split(importID, "-")
+				if len(parts) != 3 {
+					return nil, fmt.Errorf("invalid import ID format. Expected '<endpoint_id>-<secret_id>-<data_hash>'")
 				}
+
+				endpointID, err := strconv.Atoi(parts[0])
+				if err != nil {
+					return nil, fmt.Errorf("invalid endpoint_id: %v", err)
+				}
+
+				secretID := parts[1]
+				dataHash := parts[2]
+
 				if err := d.Set("endpoint_id", endpointID); err != nil {
+					return nil, err
+				}
+				if err := d.Set("data_hash", dataHash); err != nil {
 					return nil, err
 				}
 				d.SetId(secretID)
@@ -34,8 +59,27 @@ func resourceDockerSecret() *schema.Resource {
 		Schema: map[string]*schema.Schema{
 			"endpoint_id": {Type: schema.TypeInt, Required: true},
 			"name":        {Type: schema.TypeString, Required: true},
-			"data":        {Type: schema.TypeString, Required: true, Sensitive: true},
-			"labels":      {Type: schema.TypeMap, Optional: true, Elem: &schema.Schema{Type: schema.TypeString}},
+			"data": {
+				Type:      schema.TypeString,
+				Required:  true,
+				Sensitive: true,
+				DiffSuppressFunc: func(k, old, new string, d *schema.ResourceData) bool {
+					// Only suppress data diffs if resource already exists (has ID)
+					// Allow data to be set during creation
+					// Current diff will be checked by read
+					return d.Id() != ""
+				},
+			},
+			"data_hash": {Type: schema.TypeString, Computed: true, ForceNew: true},
+			"labels": {
+				Type:     schema.TypeMap,
+				Optional: true,
+				Elem:     &schema.Schema{Type: schema.TypeString},
+				DiffSuppressFunc: func(k, old, new string, d *schema.ResourceData) bool {
+					// Suppress diffs for the terraform.data_hash label only
+					return k == "labels.terraform.data_hash"
+				},
+			},
 			"driver": {
 				Type:     schema.TypeMap,
 				Optional: true,
@@ -81,11 +125,33 @@ func findExistingDockerSecretByName(client *APIClient, endpointID int, name stri
 	return "", nil
 }
 
-func buildSecretPayload(d *schema.ResourceData) map[string]interface{} {
+func generateDataHash(data string, client *APIClient) string {
+	// Use PBKDF2 with provider configuration
+	salt := []byte(client.PBKDF2Salt)
+	dk := pbkdf2.Key([]byte(data), salt, client.PBKDF2Iterations, 32, sha256.New)
+	return hex.EncodeToString(dk)
+}
+
+func buildSecretPayload(d *schema.ResourceData, client *APIClient) map[string]interface{} {
+	data := d.Get("data").(string)
+	dataHash := generateDataHash(data, client)
+
+	// Set the computed data_hash field
+	d.Set("data_hash", dataHash)
+
+	// Get existing labels or create new map
+	labels := make(map[string]interface{})
+	if v, ok := d.GetOk("labels"); ok {
+		labels = v.(map[string]interface{})
+	}
+
+	// Add terraform data hash label
+	labels["terraform.data_hash"] = dataHash
+
 	payload := map[string]interface{}{
 		"Name":   d.Get("name").(string),
 		"Data":   d.Get("data").(string),
-		"Labels": d.Get("labels").(map[string]interface{}),
+		"Labels": labels,
 	}
 
 	if v, ok := d.GetOk("driver"); ok {
@@ -119,7 +185,7 @@ func resourceDockerSecretCreate(d *schema.ResourceData, meta interface{}) error 
 		return resourceDockerSecretUpdate(d, meta)
 	}
 
-	payload := buildSecretPayload(d)
+	payload := buildSecretPayload(d, client)
 
 	var response struct {
 		ID string `json:"Id"`
@@ -182,9 +248,37 @@ func resourceDockerSecretRead(d *schema.ResourceData, meta interface{}) error {
 	}
 
 	d.Set("name", result.Spec.Name)
-	d.Set("labels", result.Spec.Labels)
 	d.Set("driver", result.Spec.Driver)
 	d.Set("templating", result.Spec.Templating)
+
+	// Filter out internal terraform labels from user labels
+	userLabels := make(map[string]string)
+	var storedDataHash string
+	if result.Spec.Labels != nil {
+		for k, v := range result.Spec.Labels {
+			if k == "terraform.data_hash" {
+				storedDataHash = v
+			} else {
+				userLabels[k] = v
+			}
+		}
+	}
+
+	d.Set("labels", userLabels)
+
+	// Compare current data hash with stored hash and update if different
+	if currentData, ok := d.GetOk("data"); ok {
+		currentDataHash := generateDataHash(currentData.(string), client)
+		if storedDataHash != "" && currentDataHash != storedDataHash {
+			// Data has changed, update the hash to trigger ForceNew
+			d.Set("data_hash", currentDataHash)
+		} else if storedDataHash != "" {
+			// Data hasn't changed, keep the stored hash
+			d.Set("data_hash", storedDataHash)
+		}
+	} else if storedDataHash != "" {
+		d.Set("data_hash", storedDataHash)
+	}
 
 	return nil
 }
@@ -194,7 +288,7 @@ func resourceDockerSecretUpdate(d *schema.ResourceData, meta interface{}) error 
 	endpointID := d.Get("endpoint_id").(int)
 	id := d.Id()
 
-	payload := buildSecretPayload(d)
+	payload := buildSecretPayload(d, client)
 
 	path := fmt.Sprintf("/endpoints/%d/docker/secrets/%s/update", endpointID, id)
 	resp, err := client.DoRequest(http.MethodPost, path, nil, payload)

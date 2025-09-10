@@ -51,6 +51,18 @@ func Provider() *schema.Provider {
 				DefaultFunc: schema.EnvDefaultFunc("PORTAINER_SKIP_SSL_VERIFY", false),
 				Description: "Verify the SSL/TLS certificate for the Portainer endpoint",
 			},
+			"pbkdf2_salt": {
+				Type:        schema.TypeString,
+				Optional:    true,
+				Default:     "default",
+				Description: "Salt used for PBKDF2 hashing in Docker secrets",
+			},
+			"pbkdf2_iterations": {
+				Type:        schema.TypeInt,
+				Optional:    true,
+				Default:     10000,
+				Description: "Number of iterations for PBKDF2 hashing in Docker secrets",
+			},
 		},
 		ResourcesMap: map[string]*schema.Resource{
 			"portainer_user":                                    resourceUser(),
@@ -132,10 +144,12 @@ func Provider() *schema.Provider {
 
 // APIClient is a simple client struct to store connection information.
 type APIClient struct {
-	Endpoint   string
-	APIKey     string
-	JWTToken   string
-	HTTPClient http.Client
+	Endpoint         string
+	APIKey           string
+	JWTToken         string
+	HTTPClient       http.Client
+	PBKDF2Salt       string
+	PBKDF2Iterations int
 }
 
 // DoRequest is a reusable method for making API requests
@@ -230,10 +244,12 @@ func configureProvider(ctx context.Context, d *schema.ResourceData) (interface{}
 	}
 
 	client := &APIClient{
-		Endpoint:   endpoint,
-		APIKey:     apiKey,
-		JWTToken:   "",
-		HTTPClient: *http_client,
+		Endpoint:         endpoint,
+		APIKey:           apiKey,
+		JWTToken:         "",
+		HTTPClient:       *http_client,
+		PBKDF2Salt:       d.Get("pbkdf2_salt").(string),
+		PBKDF2Iterations: d.Get("pbkdf2_iterations").(int),
 	}
 
 	// Authenticate via user/password and fetch JWT if api_key is not used
